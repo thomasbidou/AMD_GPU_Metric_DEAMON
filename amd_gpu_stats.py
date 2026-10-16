@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""amd_gpu stats daemon (Strix Halo / APU Radeon 8060S, unified memory).
+"""amd_gpu stats daemon — multi-GPU AMD (dGPU RX 9070 XT + iGPU, APU 8060S, ...).
 
-Polls `rocm-smi` (+ `amd-smi` for VRAM GiB) and the `amdgpu`/`k10temp`
-hwmon nodes, plus /proc system metrics (CPU %, CPU temp, RAM), and serves
-a small JSON document over HTTP so a remote Home Assistant instance can
-poll it without needing the AMD stack.
+Polls `rocm-smi` (+ `amd-smi` for unified-memory VRAM GiB on APUs), the
+per-card `amdgpu` hwmon / sysfs nodes, and /proc system metrics (CPU %,
+CPU temp, RAM), then serves a small JSON document over HTTP so a remote
+Home Assistant instance can poll it without needing the AMD stack.
 
 Stdlib only. No third-party deps.
 
@@ -31,14 +31,19 @@ level for backward compat with the existing `nvidia_gpu` integration):
     "collected_at": <unix ts>
   }
 
-APU / iGPU notes (values that are genuinely unavailable are null, never 0):
-  * fan_speed_pct        -> null  (passive iGPU, no fan: rocm-smi/amd-smi say N/A)
-  * power_limit_w        -> null  (no fixed TDP cap exposed on the APU)
-  * power_usage_pct      -> null  (needs a power limit to compute a ratio)
-  * memory_controller_util_pct -> null when "Memory Activity" is N/A
-  * memory_used_gib / memory_total_gib -> the *unified-memory* slice the
-    GPU can address, read from `amd-smi` (used/total MB); null if amd-smi
-    is unavailable.
+Multi-GPU notes (values that are genuinely unavailable are null, never 0):
+  * rocm-smi card indices do NOT match sysfs cardN order (observed: rocm
+    card0 = the dGPU, sysfs card0 = the iGPU). Per-card sysfs data is
+    therefore mapped by PCI Device ID + Subsystem ID, with an ordered
+    fallback when ids are missing.
+  * fan_speed_pct -> null only when the card exposes no fan (passive
+    iGPU/APU). A discrete card with fan1_max > 0 reports a real % (0 =
+    fan genuinely stopped, distinct from null).
+  * power_limit_w -> from hwmon power1_cap when present (e.g. 330 W on a
+    9070 XT); null on APUs with no fixed TDP cap.
+  * memory_used_gib / memory_total_gib -> `amd-smi` when available
+    (authoritative for APU unified memory), else sysfs
+    mem_info_vram_used/total (discrete VRAM), else rocm-smi VRAM % only.
 """
 from __future__ import annotations
 
@@ -47,6 +52,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import subprocess
 import threading
@@ -71,11 +77,34 @@ SUBPROC_TIMEOUT_S = 10
 ROCM_FLAGS = [
     "--showuse",      # GPU use (%)
     "--showmemuse",   # GPU Memory Allocated (VRAM%), Memory Activity
-    "--showpower",    # Current Socket Graphics Package Power (W)
+    "--showpower",    # Graphics Package Power (W)
     "--showtemp",     # Temperature (Sensor edge) (C)
-    "--showid",       # Device Name, Device ID, GUID
+    "--showid",       # Device Name, Device ID, GUID, Subsystem ID
     "--json",
 ]
+
+# rocm-smi exposes the power draw under different key names depending on
+# the part: discrete dGPUs use "Average Graphics Package Power (W)",
+# APUs/iGPUs use "Current Socket Graphics Package Power (W)".
+POWER_KEYS = (
+    "Average Graphics Package Power (W)",
+    "Current Socket Graphics Package Power (W)",
+)
+
+# Where rocm-smi / amd-smi live when they are NOT on $PATH (systemd's
+# default PATH does not include /opt/rocm/bin — the #1 cause of the daemon
+# silently falling back to a single hwmon card).
+ROCM_CANDIDATE_DIRS = (
+    "/opt/rocm/bin",
+    "/usr/lib/rocm/bin",
+    "/usr/local/bin",
+)
+AMD_SMI_CANDIDATE_DIRS = (
+    "/opt/rocm/bin",
+    "/usr/lib/rocm/bin",
+    "/usr/bin",
+    "/usr/local/bin",
+)
 
 log = logging.getLogger("amd_gpu_stats")
 
@@ -137,8 +166,34 @@ def _run(cmd: list[str], timeout: int = SUBPROC_TIMEOUT_S) -> Optional[str]:
         return None
 
 
-def _gib(v: Optional[float]) -> Optional[float]:
-    return None if v is None else round(v, 3)
+def _resolve_tool(name: str, extra_dirs: tuple[str, ...]) -> Optional[str]:
+    """Locate a helper binary even when its dir is not on $PATH.
+
+    systemd services run with a minimal PATH that typically lacks
+    /opt/rocm/bin; relying on bare PATH made the daemon blind on exactly
+    those hosts. Check $PATH first, then the known install locations
+    (including versioned /opt/rocm-7.x/bin trees).
+    """
+    found = shutil.which(name)
+    if found:
+        return found
+    candidates: list[str] = []
+    for d in extra_dirs:
+        candidates.append(os.path.join(d, name))
+    for pat in ("/opt/rocm-*/" + name, "/usr/lib/rocm-*/" + name):
+        candidates.extend(sorted(glob.glob(pat)))
+    for c in candidates:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            log.info("resolved %s outside PATH: %s", name, c)
+            return c
+    return None
+
+
+ROCM_SMI = _resolve_tool("rocm-smi", ROCM_CANDIDATE_DIRS)
+AMD_SMI = _resolve_tool("amd-smi", AMD_SMI_CANDIDATE_DIRS)
+if ROCM_SMI is None:
+    log.warning("rocm-smi not found on PATH or in %s — degraded sysfs-only mode",
+                list(ROCM_CANDIDATE_DIRS))
 
 
 # --------------------------------------------------------------------------
@@ -147,9 +202,11 @@ def _gib(v: Optional[float]) -> Optional[float]:
 def _rocm_json() -> Optional[dict]:
     """Parse `rocm-smi <flags> --json` -> { "cardN": {metric: value}, ... }.
 
-    Returns None on any failure so callers can fall back.
+    Returns None on any failure so callers can fall back to sysfs.
     """
-    out = _run(["rocm-smi"] + ROCM_FLAGS)
+    if ROCM_SMI is None:
+        return None
+    out = _run([ROCM_SMI] + ROCM_FLAGS)
     if out is None:
         return None
     # The JSON is the last line; strip any non-JSON preamble just in case.
@@ -171,13 +228,15 @@ def _rocm_json() -> Optional[dict]:
 
 def _rocm_driver_version() -> Optional[str]:
     """`rocm-smi --showdriverversion` -> 'Driver version: <X>'."""
-    out = _run(["rocm-smi", "--showdriverversion"])
-    if out is None:
+    if ROCM_SMI is None:
         return None
-    m = re.search(r"Driver version:\s*(\S+)", out)
-    if m:
-        return m.group(1)
-    # Fallback: the kernel release is what AMD reports as the driver here.
+    out = _run([ROCM_SMI, "--showdriverversion"])
+    if out is not None:
+        m = re.search(r"Driver version:\s*(\S+)", out)
+        if m:
+            return m.group(1)
+    # Fallback: the kernel release is what AMD reports as the driver here
+    # (amdgpu ships in-kernel).
     try:
         with open("/proc/sys/kernel/osrelease") as fh:
             return fh.read().strip()
@@ -185,53 +244,130 @@ def _rocm_driver_version() -> Optional[str]:
         return None
 
 
-def _amdgpu_hwmon() -> Optional[str]:
-    """Return the hwmon dir backing the amdgpu driver (card0), or None."""
+# --------------------------------------------------------------------------
+# per-card sysfs (amdgpu) — the source of truth for per-GPU hwmon data
+# --------------------------------------------------------------------------
+def _sysfs_cards() -> list[dict]:
+    """One entry per AMD drm card: PCI ids, hwmon dir, VRAM in bytes.
+
+    Only real cards (card0, card1, ...) are considered — connector nodes
+    (card0-DP-1) are skipped. Only vendor 0x1002 (AMD) cards are kept.
+    """
     try:
-        links = sorted(glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*"))
+        names = [
+            n for n in os.listdir("/sys/class/drm")
+            if re.fullmatch(r"card\d+", n)
+        ]
     except OSError:
-        return None
-    for link in links:
-        try:
-            target = os.path.realpath(link)
-            if _read_str(os.path.join(target, "name")) == "amdgpu":
-                return target
-        except OSError:
+        return []
+
+    cards: list[dict] = []
+    for name in sorted(names, key=lambda n: int(n[4:])):
+        dev = os.path.realpath(os.path.join("/sys/class/drm", name, "device"))
+        vendor = _read_str(os.path.join(dev, "vendor"))
+        if vendor is None or vendor.lower() != "0x1002":
             continue
+        hwmon: Optional[str] = None
+        for h in sorted(glob.glob(os.path.join(dev, "hwmon", "hwmon*"))):
+            if _read_str(os.path.join(h, "name")) == "amdgpu":
+                hwmon = h
+                break
+        cards.append({
+            "name": name,
+            "device": _read_str(os.path.join(dev, "device")),
+            "subsystem_device": _read_str(os.path.join(dev, "subsystem_device")),
+            "hwmon": hwmon,
+            "vram_total_bytes": _read_int(os.path.join(dev, "mem_info_vram_total")),
+            "vram_used_bytes": _read_int(os.path.join(dev, "mem_info_vram_used")),
+        })
+    return cards
+
+
+def _match_sysfs(
+    rocm_card: Optional[dict],
+    idx: int,
+    sysfs: list[dict],
+    used: set[int],
+) -> Optional[dict]:
+    """Pick the sysfs card matching a rocm-smi card.
+
+    rocm-smi card indices do NOT match sysfs cardN order (observed reversed
+    on 9700X + 9070 XT), so match by PCI Device ID + Subsystem ID, taking
+    the first not-yet-used entry. Fall back to positional order when the
+    rocm card carries no usable ids (old rocm-smi, or rocm-smi absent).
+    """
+    dev = sub = None
+    if isinstance(rocm_card, dict):
+        dev = rocm_card.get("Device ID")
+        sub = rocm_card.get("Subsystem ID")
+        dev = dev.lower() if isinstance(dev, str) else None
+        sub = sub.lower() if isinstance(sub, str) else None
+    if dev:
+        for j, c in enumerate(sysfs):
+            if j in used:
+                continue
+            if c.get("device") == dev and (sub is None or c.get("subsystem_device") in (sub, None)):
+                used.add(j)
+                return c
+    if idx < len(sysfs) and idx not in used:
+        used.add(idx)
+        return sysfs[idx]
     return None
 
 
-def _hwmon_gpu_temp_c() -> Optional[int]:
-    base = _amdgpu_hwmon()
-    if base is None:
+def _hwmon_temp_c(hwmon: Optional[str]) -> Optional[int]:
+    if not hwmon:
         return None
-    v = _read_int(os.path.join(base, "temp1_input"))  # millidegree C
+    v = _read_int(os.path.join(hwmon, "temp1_input"))  # millidegree C
     return None if v is None else v // 1000
 
 
-def _hwmon_gpu_power_w() -> Optional[float]:
-    base = _amdgpu_hwmon()
-    if base is None:
+def _hwmon_power_w(hwmon: Optional[str]) -> Optional[float]:
+    if not hwmon:
         return None
-    v = _read_int(os.path.join(base, "power1_input"))  # micro-watt
-    return None if v is None else round(v / 1_000_000.0, 3)
+    # Instantaneous sample first, then the (always-present on dGPUs)
+    # average counter. Both are micro-watts.
+    for f in ("power1_input", "power1_average"):
+        v = _read_int(os.path.join(hwmon, f))
+        if v is not None:
+            return round(v / 1_000_000.0, 3)
+    return None
 
 
-def _amdsmi_mem_mb() -> list[tuple[Optional[float], Optional[float]]]:
+def _hwmon_fan_pct(hwmon: Optional[str]) -> Optional[float]:
+    """Fan speed as % of max; None when the card has no fan at all."""
+    if not hwmon:
+        return None
+    mx = _read_int(os.path.join(hwmon, "fan1_max"))
+    v = _read_int(os.path.join(hwmon, "fan1_input"))
+    if mx is None or v is None or mx <= 0:
+        return None
+    return round(100.0 * v / mx, 1)
+
+
+def _hwmon_power_cap_w(hwmon: Optional[str]) -> Optional[float]:
+    if not hwmon:
+        return None
+    v = _read_int(os.path.join(hwmon, "power1_cap"))  # micro-watt
+    if v is None or v <= 0:
+        return None
+    return round(v / 1_000_000.0, 1)
+
+
+def _amdsmi_mem_mb() -> list[tuple[float, float]]:
     """Parse `amd-smi` overview -> list of (used_mb, total_mb) per GPU.
 
     The overview has one "NNNNN/NNNNN MB" pair per GPU (unified-memory
-    slice the GPU can address). This is the *only* source that exposes the
-    GiB figures on this APU, so it is the authoritative memory source.
+    slice the GPU can address). Authoritative memory source on APUs
+    (Strix Halo); simply absent on dGPU-only boxes.
     """
-    out = _run(["amd-smi"])
+    if AMD_SMI is None:
+        return []
+    out = _run([AMD_SMI])
     if out is None:
         return []
     pairs = re.findall(r"(\d+)/(\d+)\s*MB", out)
-    result: list[tuple[Optional[float], Optional[float]]] = []
-    for used, total in pairs:
-        result.append((float(used), float(total)))
-    return result
+    return [(float(u), float(t)) for u, t in pairs]
 
 
 # --------------------------------------------------------------------------
@@ -241,10 +377,11 @@ def _gpu_from_sources(
     idx: int,
     rocm: Optional[dict],
     driver_version: Optional[str],
-    mem_pairs: list[tuple[Optional[float], Optional[float]]],
+    mem_pairs: list[tuple[float, float]],
+    sysfs: list[dict],
+    used: set[int],
 ) -> dict:
     """Build one GPU dict (all target keys present; null where unknown)."""
-    # Primary: rocm-smi --json for this card (key "cardN").
     card = {}
     if isinstance(rocm, dict):
         card = rocm.get(f"card{idx}") or {}
@@ -253,51 +390,67 @@ def _gpu_from_sources(
         v = card.get(key)
         return v if isinstance(v, str) else None
 
+    sys = _match_sysfs(card if card else None, idx, sysfs, used)
+    hwmon = sys["hwmon"] if sys else None
+
     # --- identity ---
-    name = cval("Device Name") or f"AMD GPU {idx}"
-    uuid = cval("GUID") or cval("Device ID") or f"amd-gpu-{idx}"
+    name = cval("Device Name") or (
+        f"AMD GPU {sys['name']}" if sys else f"AMD GPU {idx}"
+    )
+    uuid = cval("GUID") or cval("Unique ID") or cval("Device ID") or f"amd-gpu-{idx}"
 
     # --- utilization ---
     gpu_util = _to_float(cval("GPU use (%)"))
 
-    # --- temperature (primary rocm edge; fallback hwmon amdgpu) ---
+    # --- temperature (primary rocm edge; fallback this card's hwmon) ---
     temp_c = _to_int(cval("Temperature (Sensor edge) (C)"))
     if temp_c is None:
-        temp_c = _hwmon_gpu_temp_c()
+        temp_c = _hwmon_temp_c(hwmon)
 
-    # --- power draw (primary rocm socket PPT; fallback hwmon) ---
-    power_draw_w = _to_float(cval("Current Socket Graphics Package Power (W)"))
+    # --- power draw (dGPU + APU key names; fallback this card's hwmon) ---
+    power_draw_w = None
+    for key in POWER_KEYS:
+        power_draw_w = _to_float(cval(key))
+        if power_draw_w is not None:
+            break
     if power_draw_w is None:
-        power_draw_w = _hwmon_gpu_power_w()
+        power_draw_w = _hwmon_power_w(hwmon)
 
-    # --- memory controller / bandwidth utilization ---
-    mem_activity = cval("Memory Activity")  # N/A on this APU -> None
-    mem_controller_util = _to_float(mem_activity)
+    # --- power limit (hwmon power1_cap; null on passive APUs) ---
+    power_limit_w = _hwmon_power_cap_w(hwmon)
 
-    # --- VRAM (unified-memory slice) : authoritative from amd-smi ---
-    mem_used_gib = mem_total_gib = None
-    mem_used_pct = None
+    # --- fan (hwmon fan1_input/fan1_max; null on passive iGPU/APU) ---
+    fan_speed_pct = _hwmon_fan_pct(hwmon)
+
+    power_usage_pct = (
+        round(100.0 * power_draw_w / power_limit_w, 2)
+        if (power_draw_w is not None and power_limit_w)
+        else None
+    )
+
+    # --- memory controller / bandwidth utilization (N/A on most parts) ---
+    mem_controller_util = _to_float(cval("Memory Activity"))
+
+    # --- VRAM: amd-smi (APU unified memory) -> sysfs -> rocm VRAM % ---
+    mem_used_gib = mem_total_gib = mem_used_pct = None
     if idx < len(mem_pairs) and mem_pairs[idx] is not None:
         used_mb, total_mb = mem_pairs[idx]
         mem_used_gib = round(used_mb / 1024.0, 3)
         mem_total_gib = round(total_mb / 1024.0, 3)
         if total_mb:
             mem_used_pct = round(100.0 * used_mb / total_mb, 1)
+    elif sys and sys["vram_total_bytes"]:
+        total_b = sys["vram_total_bytes"]
+        used_b = sys["vram_used_bytes"]
+        mem_total_gib = round(total_b / (1024 ** 3), 3)
+        if used_b is not None:
+            mem_used_gib = round(used_b / (1024 ** 3), 3)
+            mem_used_pct = round(100.0 * used_b / total_b, 1)
     else:
         # rocm-smi only exposes a VRAM % (no GiB) — use it for pct only.
         vram_pct = cval("GPU Memory Allocated (VRAM%)")
         if vram_pct:
             mem_used_pct = _to_float(vram_pct)
-
-    # --- APU / iGPU invariants (genuinely unavailable -> null) ---
-    # Passive iGPU: no fan. No fixed TDP cap exposed on the APU.
-    fan_speed_pct = None
-    power_limit_w = None
-    power_usage_pct = (
-        round(100.0 * power_draw_w / power_limit_w, 2)
-        if (power_draw_w is not None and power_limit_w)
-        else None
-    )
 
     return {
         "name": name,
@@ -333,14 +486,20 @@ def collect() -> Optional[dict]:
     rocm = _rocm_json()
     driver_version = _rocm_driver_version()
     mem_pairs = _amdsmi_mem_mb()
+    sysfs = _sysfs_cards()
 
     # How many GPUs? rocm-smi JSON keys (card0..N) define the count; if
-    # rocm-smi failed we still emit a single GPU so the card stays visible.
-    n_cards = len(rocm) if isinstance(rocm, dict) and rocm else 1
+    # rocm-smi is unavailable we still emit one GPU per sysfs card so the
+    # box stays visible (degraded, hwmon-only) — or a single placeholder.
+    n_cards = (
+        len(rocm) if isinstance(rocm, dict) and rocm
+        else max(1, len(sysfs))
+    )
 
+    used: set[int] = set()
     gpus: list[dict] = []
     for idx in range(n_cards):
-        g = _gpu_from_sources(idx, rocm, driver_version, mem_pairs)
+        g = _gpu_from_sources(idx, rocm, driver_version, mem_pairs, sysfs, used)
         if _gpu_has_any_value(g):
             gpus.append(g)
 
@@ -519,7 +678,7 @@ def poll_loop() -> None:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "amd-gpu-stats/1.0"
+    server_version = "amd-gpu-stats/1.1"
 
     def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
         self.send_response(code)

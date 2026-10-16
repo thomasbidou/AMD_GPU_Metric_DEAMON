@@ -12,6 +12,8 @@ Restart=always
 RestartSec=3
 Environment=AMD_GPU_STATS_PORT=8791
 Environment=AMD_GPU_STATS_POLL=3
+# systemd's default PATH lacks /opt/rocm/bin, where rocm-smi lives.
+Environment=PATH=/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 [Install]
 WantedBy=multi-user.target
