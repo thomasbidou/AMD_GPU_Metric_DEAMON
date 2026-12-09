@@ -100,7 +100,7 @@ ancienne, ajouter `Environment=PATH=/opt/rocm/bin:...` (fourni dans
 
 ```bash
 # 0) ajuster WorkingDirectory / ExecStart / User= dans l'unité si besoin
-#    (défaut : /home/thomas/workspace/AMD_GPU_Metric_DEAMON)
+#    (défaut : /home/thomas/AMD_GPU_Metric_DEAMON)
 # 1) copier l'unité
 sudo cp amd-gpu-stats.service /etc/systemd/system/
 # 2) recharger + activer
