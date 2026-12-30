@@ -516,6 +516,7 @@ def collect() -> Optional[dict]:
         # system
         "box": socket.gethostname(),
         "cpu": collect_system(),
+        "disk": collect_disk(),
         "poll_interval_s": POLL_INTERVAL_S,
         "collected_at": time.time(),
     }
@@ -635,6 +636,112 @@ def collect_system() -> dict:
         "ram_total_gib": ram_total_gib,
         "ram_used_pct": ram_used_pct,
     }
+
+
+# --------------------------------------------------------------------------
+# disk collection (df-compatible) — duplicated in each daemon repo on purpose
+# --------------------------------------------------------------------------
+DISK_FSTYPES = {"ext4", "xfs", "btrfs", "zfs", "f2fs", "ntfs", "exfat"}
+DISK_MIN_TOTAL_GIB = 10.0
+_GIB = 1024 ** 3
+
+
+def _disk_host_root() -> str:
+    """Root under which host mounts are visible (container: '/host' bind).
+
+    DISK_HOST_ROOT env wins; else auto-detect a docker container with the
+    host root mounted read-only at /host; else bare metal ("").
+    """
+    env = os.environ.get("DISK_HOST_ROOT")
+    if env is not None:
+        return env
+    if os.path.exists("/.dockerenv") and os.path.exists("/host/proc/mounts"):
+        return "/host"
+    return ""
+
+
+def _unescape_mount(m: str) -> str:
+    """/proc/mounts escapes spaces as \\040 (and other octal escapes)."""
+    return re.sub(r"\\([0-7]{3})", lambda mo: chr(int(mo.group(1), 8)), m)
+
+
+def collect_disk(host_root=None, mounts_path=None, statvfs_fn=os.statvfs,
+                 isdir_fn=os.path.isdir):
+    """Return df-compatible per-mountpoint disk stats. Never raises ([]).
+
+    Shape: [{"mount", "device", "fstype", "total_gib", "used_gib", "used_pct"}]
+    Filters: real filesystems only (DISK_FSTYPES), total >= DISK_MIN_TOTAL_GIB,
+    mountpoints that are real directories (drops file bind mounts such as
+    /etc/hostname, /etc/hosts or *.icd listed by the host /proc/mounts).
+    Dedupe: per (device, fstype), keep the shortest mountpoint only (the
+    canonical root of the filesystem). Sort: "/" first, then mount ascending.
+    Mounts source: with host_root set, read host_root + /proc/1/mounts (host
+    PID 1 mount table) — procfs "/proc/mounts" is reader-scoped ("self"), so
+    from a container it would show the CONTAINER's mounts; fallback
+    host_root + /proc/mounts. Without host_root: plain /proc/mounts.
+    """
+    try:
+        if host_root is None:
+            host_root = _disk_host_root()
+        if mounts_path is None:
+            if host_root:
+                # Lu depuis un conteneur, « racine + /proc/mounts » renvoie la
+                # table du LECTEUR (sémantique procfs « self ») — pas celle de
+                # l'hôte. « racine + /proc/1/mounts » (PID 1 hôte) donne la
+                # table hôte ; repli sur « racine + /proc/mounts » sinon.
+                cand = host_root + "/proc/1/mounts"
+                mounts_path = cand if os.path.exists(cand) else host_root + "/proc/mounts"
+            else:
+                mounts_path = "/proc/mounts"
+        entries: list[tuple[str, dict]] = []
+        with open(mounts_path) as fh:
+            lines = fh.readlines()
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            device, mount, fstype = parts[0], _unescape_mount(parts[1]), parts[2]
+            if fstype not in DISK_FSTYPES:
+                continue
+            path = re.sub(r"/{2,}", "/", host_root + mount) if host_root else mount
+            try:
+                st = statvfs_fn(path)
+            except OSError:
+                continue
+            frsize = getattr(st, "f_frsize", 0) or getattr(st, "f_bsize", 0)
+            if frsize <= 0:
+                continue
+            total = st.f_blocks * frsize
+            used = (st.f_blocks - st.f_bfree) * frsize
+            avail = st.f_bavail * frsize
+            total_gib = total / _GIB
+            if total_gib < DISK_MIN_TOTAL_GIB:
+                continue
+            if not isdir_fn(path):
+                continue  # bind mount d'un fichier (ex. /etc/hostname, *.icd)
+            denom = used + avail
+            used_pct = round(100.0 * used / denom, 1) if denom > 0 else 0.0
+            entries.append((mount, {
+                "mount": mount,
+                "device": device,
+                "fstype": fstype,
+                "total_gib": round(total_gib, 1),
+                "used_gib": round(used / _GIB, 1),
+                "used_pct": used_pct,
+            }))
+        # Dédoublonnage par (device, fstype) : ne garder que le point de
+        # montage le plus court (racine canonique du système de fichiers).
+        best: dict[tuple[str, str], tuple[int, dict]] = {}
+        for mount, entry in entries:
+            key = (entry["device"], entry["fstype"])
+            cur = best.get(key)
+            if cur is None or len(mount) < cur[0]:
+                best[key] = (len(mount), entry)
+        out = [entry for _len, entry in best.values()]
+        out.sort(key=lambda d: (d["mount"] != "/", d["mount"]))
+        return out
+    except Exception:  # noqa: BLE001 — le daemon ne crashe jamais sur le disk
+        return []
 
 
 # --------------------------------------------------------------------------
